@@ -1,4 +1,4 @@
-use super::{check_distance_operands, hamming_distance, simsimd_or_rust};
+use super::{check_distance_operands, f8_dot_stats, hamming_distance, simsimd_or_rust};
 use crate::{
     vector::vector_types::{Vector, VectorSparse, VectorType},
     Result,
@@ -36,22 +36,13 @@ fn vector_1bit_distance_dot(v1: &Vector, v2: &Vector) -> f64 {
 fn vector_f8_distance_dot(v1: &Vector, v2: &Vector) -> f64 {
     let (data1, alpha1, shift1) = v1.as_f8_data();
     let (data2, alpha2, shift2) = v2.as_f8_data();
-    let dims = v1.dims;
-
-    let (mut sum1, mut sum2, mut doti) = (0u64, 0u64, 0u64);
-    for i in 0..dims {
-        let q1 = data1[i] as u64;
-        let q2 = data2[i] as u64;
-        sum1 += q1;
-        sum2 += q2;
-        doti += q1 * q2;
-    }
+    let (sum1, sum2, doti) = f8_dot_stats(data1, data2);
 
     let a1 = alpha1 as f64;
     let a2 = alpha2 as f64;
     let s1 = shift1 as f64;
     let s2 = shift2 as f64;
-    let d = dims as f64;
+    let d = v1.dims as f64;
 
     let dot = a1 * a2 * doti as f64 + a1 * s2 * sum1 as f64 + a2 * s1 * sum2 as f64 + s1 * s2 * d;
     -dot
@@ -271,5 +262,34 @@ mod tests {
         let v2_f32 = vector_convert(v2, VectorType::Float32Dense).unwrap();
         let d_f32 = vector_distance_dot(&v1_f32, &v2_f32).unwrap();
         (d_1bit - d_f32).abs() < 1e-6
+    }
+
+    #[test]
+    fn test_vector_distance_dot_f8_exact_across_lengths() {
+        for &len in &[0usize, 1, 31, 32, 33, 1536, 4097] {
+            let d1: Vec<u8> = (0..len).map(|i| ((i * 53 + 7) & 0xff) as u8).collect();
+            let d2: Vec<u8> = (0..len).map(|i| ((i * 109 + 29) & 0xff) as u8).collect();
+            let (a1, s1, a2, s2) = (0.015f32, -1.25f32, 0.025f32, 0.75f32);
+            let v1 = super::super::make_f8_vector(&d1, a1, s1);
+            let v2 = super::super::make_f8_vector(&d2, a2, s2);
+            let got = vector_distance_dot(&v1, &v2).unwrap();
+
+            let (mut sum1, mut sum2, mut doti) = (0u64, 0u64, 0u64);
+            for (&q1, &q2) in d1.iter().zip(d2.iter()) {
+                let (q1, q2) = (q1 as u64, q2 as u64);
+                sum1 += q1;
+                sum2 += q2;
+                doti += q1 * q2;
+            }
+            let expected = -(a1 as f64 * a2 as f64 * doti as f64
+                + a1 as f64 * s2 as f64 * sum1 as f64
+                + a2 as f64 * s1 as f64 * sum2 as f64
+                + s1 as f64 * s2 as f64 * len as f64);
+            assert_eq!(
+                got.to_bits(),
+                expected.to_bits(),
+                "dot mismatch at len={len}"
+            );
+        }
     }
 }

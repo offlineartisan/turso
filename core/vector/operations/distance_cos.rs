@@ -1,4 +1,4 @@
-use super::{check_distance_operands, hamming_distance, simsimd_or_rust};
+use super::{check_distance_operands, f8_stats, hamming_distance, simsimd_or_rust};
 use crate::{
     vector::vector_types::{Vector, VectorSparse, VectorType},
     Result,
@@ -28,27 +28,8 @@ pub(in crate::vector) fn vector_distance_cos(v1: &Vector, v2: &Vector) -> Result
 fn vector_f8_distance_cos(v1: &Vector, v2: &Vector) -> f64 {
     let (data1, alpha1, shift1) = v1.as_f8_data();
     let (data2, alpha2, shift2) = v2.as_f8_data();
-    let dims = v1.dims;
-
-    let (mut sum1, mut sum2, mut sumsq1, mut sumsq2, mut doti) = (0u64, 0u64, 0u64, 0u64, 0u64);
-    for i in 0..dims {
-        let q1 = data1[i] as u64;
-        let q2 = data2[i] as u64;
-        sum1 += q1;
-        sum2 += q2;
-        sumsq1 += q1 * q1;
-        sumsq2 += q2 * q2;
-        doti += q1 * q2;
-    }
-
-    f8_cos_from_stats(
-        dims,
-        alpha1,
-        shift1,
-        alpha2,
-        shift2,
-        (sum1, sum2, sumsq1, sumsq2, doti),
-    )
+    let stats = f8_stats(data1, data2);
+    f8_cos_from_stats(v1.dims, alpha1, shift1, alpha2, shift2, stats)
 }
 
 /// Computes cosine distance from the integer sums of two quantized Float8 vectors.
