@@ -1,4 +1,4 @@
-use super::{check_distance_operands, simsimd_or_rust};
+use super::{check_distance_operands, f8_stats, simsimd_or_rust};
 use crate::{
     vector::vector_types::{Vector, VectorSparse, VectorType},
     LimboError, Result,
@@ -29,14 +29,77 @@ pub(in crate::vector) fn vector_distance_l2(v1: &Vector, v2: &Vector) -> Result<
 fn vector_f8_distance_l2(v1: &Vector, v2: &Vector) -> f64 {
     let (data1, alpha1, shift1) = v1.as_f8_data();
     let (data2, alpha2, shift2) = v2.as_f8_data();
-    let mut sum = 0.0f64;
-    for i in 0..v1.dims {
-        let f1 = alpha1 as f64 * data1[i] as f64 + shift1 as f64;
-        let f2 = alpha2 as f64 * data2[i] as f64 + shift2 as f64;
-        let d = f1 - f2;
-        sum += d * d;
+    let stats = f8_stats(data1, data2);
+    f8_l2_from_stats(v1.dims, alpha1, shift1, alpha2, shift2, stats)
+}
+
+/// Computes L2 distance from the integer sums of two quantized Float8 vectors.
+///
+/// Uses the symmetric variance/covariance identity:
+/// `d * sum(((a1*q1 + s1) - (a2*q2 + s2))^2)`
+/// `= a1*a2*(v1 + v2 - 2*cov) + 0.5*(a1 - a2)*((a1 + a2)*(v1 - v2) + (a1 - a2)*(v1 + v2)) + dm^2`,
+/// where `vk = d*sumsqk - sumk^2`, `cov = d*doti - sum1*sum2`, and
+/// `dm = 0.5*((a1 + a2)*(sum1 - sum2) + (a1 - a2)*(sum1 + sum2)) + (s1 - s2)*d`.
+///
+/// Expanding in terms of exact integer variances and `(a1 - a2)` avoids catastrophic
+/// cancellation when `shift` is large or the two vectors are close, and keeps the result
+/// bit-exact symmetric when swapping `v1` and `v2`.
+fn f8_l2_from_stats(
+    dims: usize,
+    alpha1: f32,
+    shift1: f32,
+    alpha2: f32,
+    shift2: f32,
+    (sum1, sum2, sumsq1, sumsq2, doti): (u64, u64, u64, u64, u64),
+) -> f64 {
+    if dims == 0 {
+        return 0.0;
     }
-    sum.sqrt()
+
+    let a1 = alpha1 as f64;
+    let a2 = alpha2 as f64;
+    let s1 = shift1 as f64;
+    let s2 = shift2 as f64;
+    let d = dims as f64;
+
+    // For dims <= 1 << 22, dims * sumsq <= dims^2 * 65025 <= 1.14e18 < i64::MAX / 4,
+    // so v1, v2, cov, v1 + v2 - 2*cov, v1 - v2, and v1 + v2 all fit in signed i64.
+    let (v_diff, v_sub, v_add, s_sub, s_add) = if dims <= (1 << 22) {
+        let du = dims as u64;
+        let v1 = (du * sumsq1 - sum1 * sum1) as i64;
+        let v2 = (du * sumsq2 - sum2 * sum2) as i64;
+        let cov = (du * doti) as i64 - (sum1 * sum2) as i64;
+        (
+            (v1 + v2 - 2 * cov) as f64,
+            (v1 - v2) as f64,
+            (v1 + v2) as f64,
+            (sum1 as i64 - sum2 as i64) as f64,
+            (sum1 + sum2) as f64,
+        )
+    } else {
+        let du = dims as u128;
+        let v1 = (du * sumsq1 as u128 - (sum1 as u128) * (sum1 as u128)) as i128;
+        let v2 = (du * sumsq2 as u128 - (sum2 as u128) * (sum2 as u128)) as i128;
+        let cov = (du * doti as u128) as i128 - (sum1 as i128) * (sum2 as i128);
+        (
+            (v1 + v2 - 2 * cov) as f64,
+            (v1 - v2) as f64,
+            (v1 + v2) as f64,
+            (sum1 as i128 - sum2 as i128) as f64,
+            (sum1 as u128 + sum2 as u128) as f64,
+        )
+    };
+
+    let da = a1 - a2;
+    let sa = a1 + a2;
+    let dm = 0.5 * (sa * s_sub + da * s_add) + (s1 - s2) * d;
+    let num = a1 * a2 * v_diff + 0.5 * da * (sa * v_sub + da * v_add) + dm * dm;
+    // Clamp tiny negative floating-point rounding residue without swallowing NaN.
+    if num < 0.0 {
+        0.0
+    } else {
+        (num / d).sqrt()
+    }
 }
 
 fn vector_f32_distance_l2_simsimd(v1: &[f32], v2: &[f32]) -> f64 {
@@ -327,5 +390,78 @@ mod tests {
         let v1 = Vector::from_1bit(4, crate::alloc::vec![0b1010]);
         let v2 = Vector::from_1bit(4, crate::alloc::vec![0b0101]);
         assert!(vector_distance_l2(&v1, &v2).is_err());
+    }
+
+    #[test]
+    fn test_vector_distance_l2_f8_edge_cases_and_symmetry() {
+        let empty = super::super::make_f8_vector(&[], 1.0, 0.0);
+        assert_eq!(vector_distance_l2(&empty, &empty).unwrap(), 0.0);
+
+        // Identical non-trivial vectors with large shift must give exact 0.0.
+        let q1: Vec<u8> = (0..1536).map(|i| ((i * 37 + 11) & 0xff) as u8).collect();
+        let same = super::super::make_f8_vector(&q1, 0.0125, 1_000_000.0);
+        assert_eq!(vector_distance_l2(&same, &same).unwrap(), 0.0);
+
+        // Near-equal vectors with large shift and 1-ULP alpha difference:
+        // tests cancellation resistance and bit-exact symmetry.
+        let mut q2 = q1.clone();
+        q2[777] = q2[777].wrapping_add(1);
+        let a1 = 0.0125f32;
+        let a2 = f32::from_bits(a1.to_bits() + 1);
+        let v1 = super::super::make_f8_vector(&q1, a1, 1_000_000.0);
+        let v2 = super::super::make_f8_vector(&q2, a2, 1_000_000.0);
+        let d12 = vector_distance_l2(&v1, &v2).unwrap();
+        let d21 = vector_distance_l2(&v2, &v1).unwrap();
+        let expected = reference_f8_l2(&v1, &v2);
+        assert_eq!(
+            d12.to_bits(),
+            d21.to_bits(),
+            "L2 must be bit-exact symmetric"
+        );
+        assert!(
+            (d12 - expected).abs() <= 1e-10 * expected.max(1.0),
+            "L2 cancellation drift: got {d12}, expected {expected}"
+        );
+
+        // NaN parameter must propagate NaN rather than clamping to 0.0.
+        let nan_vec = super::super::make_f8_vector(&[1, 2, 3, 4], f32::NAN, 0.0);
+        let ok_vec = super::super::make_f8_vector(&[1, 2, 3, 4], 1.0, 0.0);
+        assert!(vector_distance_l2(&nan_vec, &ok_vec).unwrap().is_nan());
+    }
+
+    #[test]
+    fn test_vector_distance_l2_f8_wide_i128_fallback() {
+        // Exercises the dims > (1 << 22) i128 fallback directly:
+        // v1 has half 0s and half 1s with alpha=1, shift=0; v2 is all 0s with alpha=2, shift=0.
+        // Sum of squared differences = (dims / 2) * 1^2.
+        let dims = (1usize << 22) + 2;
+        let half = (dims / 2) as u64;
+        let stats = (half, 0, half, 0, 0);
+        let dist = f8_l2_from_stats(dims, 1.0, 0.0, 2.0, 0.0, stats);
+        let expected = (half as f64).sqrt();
+        assert!(
+            (dist - expected).abs() <= 1e-9 * expected,
+            "wide i128 fallback drift: got {dist}, expected {expected}"
+        );
+
+        // Also test non-zero cov in i128 fallback: v1 = q, v2 = 2*q (alpha2 = 2, alpha1 = 1)
+        // for half 1s, half 0s => diff = (1 - 2)^2 on `half` entries => same sqrt(half).
+        let stats_same_q = (half, half, half, half, half);
+        let dist_cov = f8_l2_from_stats(dims, 1.0, 0.0, 2.0, 0.0, stats_same_q);
+        assert!(
+            (dist_cov - expected).abs() <= 1e-9 * expected,
+            "wide i128 cov fallback drift: got {dist_cov}, expected {expected}"
+        );
+    }
+
+    fn reference_f8_l2(v1: &Vector, v2: &Vector) -> f64 {
+        let (d1, a1, s1) = v1.as_f8_data();
+        let (d2, a2, s2) = v2.as_f8_data();
+        let mut sum = 0.0f64;
+        for (&q1, &q2) in d1.iter().zip(d2.iter()) {
+            let diff = (a1 as f64 * q1 as f64 + s1 as f64) - (a2 as f64 * q2 as f64 + s2 as f64);
+            sum += diff * diff;
+        }
+        sum.sqrt()
     }
 }
