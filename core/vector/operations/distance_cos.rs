@@ -41,17 +41,76 @@ fn vector_f8_distance_cos(v1: &Vector, v2: &Vector) -> f64 {
         doti += q1 * q2;
     }
 
+    f8_cos_from_stats(
+        dims,
+        alpha1,
+        shift1,
+        alpha2,
+        shift2,
+        (sum1, sum2, sumsq1, sumsq2, doti),
+    )
+}
+
+/// Computes cosine distance from the integer sums of two quantized Float8 vectors.
+///
+/// Uses the variance/covariance identity `d * sum((a*q + s)^2) = a^2 * (d*sumsq - sum^2) +
+/// (a*sum + s*d)^2` so each norm is a sum of non-negative terms and cannot cancel below zero.
+/// Zero-vector handling matches `simsimd` and the `f32`/`f64` Rust fallbacks: `0.0` when both
+/// vectors are zero, and `1.0` when one is zero or the dot product is zero.
+fn f8_cos_from_stats(
+    dims: usize,
+    alpha1: f32,
+    shift1: f32,
+    alpha2: f32,
+    shift2: f32,
+    (sum1, sum2, sumsq1, sumsq2, doti): (u64, u64, u64, u64, u64),
+) -> f64 {
+    if dims == 0 {
+        return 0.0;
+    }
+
     let a1 = alpha1 as f64;
     let a2 = alpha2 as f64;
     let s1 = shift1 as f64;
     let s2 = shift2 as f64;
     let d = dims as f64;
 
-    let dot = a1 * a2 * doti as f64 + a1 * s2 * sum1 as f64 + a2 * s1 * sum2 as f64 + s1 * s2 * d;
-    let norm1 = a1 * a1 * sumsq1 as f64 + 2.0 * a1 * s1 * sum1 as f64 + s1 * s1 * d;
-    let norm2 = a2 * a2 * sumsq2 as f64 + 2.0 * a2 * s2 * sum2 as f64 + s2 * s2 * d;
+    // For dims <= 1 << 23, dims * sumsq <= dims^2 * 65025 <= 4.58e18 < i64::MAX,
+    // so the exact integer variances and covariance fit in 64-bit hardware integers.
+    let (var1, var2, cov) = if dims <= (1 << 23) {
+        let du = dims as u64;
+        (
+            (du * sumsq1 - sum1 * sum1) as f64,
+            (du * sumsq2 - sum2 * sum2) as f64,
+            ((du * doti) as i64 - (sum1 * sum2) as i64) as f64,
+        )
+    } else {
+        let du = dims as u128;
+        (
+            (du * sumsq1 as u128 - (sum1 as u128) * (sum1 as u128)) as f64,
+            (du * sumsq2 as u128 - (sum2 as u128) * (sum2 as u128)) as f64,
+            ((du * doti as u128) as i128 - (sum1 as i128) * (sum2 as i128)) as f64,
+        )
+    };
 
-    1.0 - dot / (norm1 * norm2).sqrt()
+    let mean1 = a1 * sum1 as f64 + s1 * d;
+    let mean2 = a2 * sum2 as f64 + s2 * d;
+    let d_dot = a1 * a2 * cov + mean1 * mean2;
+    let d_norm1 = a1 * a1 * var1 + mean1 * mean1;
+    let d_norm2 = a2 * a2 * var2 + mean2 * mean2;
+
+    // Matching simsimd and the f32/f64 Rust paths: two zero vectors have distance 0.0,
+    // and any pair with dot == 0 (including a zero vector paired with a non-zero one,
+    // since var == 0 && mean == 0 forces cov == 0 and d_dot == 0) has distance 1.0.
+    // NaN inputs fail both equality checks and propagate NaN through the division.
+    if d_norm1 == 0.0 && d_norm2 == 0.0 {
+        return 0.0;
+    }
+    if d_dot == 0.0 {
+        return 1.0;
+    }
+
+    1.0 - d_dot / (d_norm1 * d_norm2).sqrt()
 }
 
 fn vector_f32_distance_cos_simsimd(v1: &[f32], v2: &[f32]) -> f64 {
@@ -198,6 +257,136 @@ mod tests {
     fn test_vector_distance_cos_f64_rust_zero_vectors() {
         assert_eq!(vector_f64_distance_cos_rust(&[], &[]), 0.0);
         assert_eq!(vector_f64_distance_cos_rust(&[1.0, 2.0], &[0.0, 0.0]), 1.0);
+    }
+
+    #[test]
+    fn test_vector_distance_cos_f8_zero_vectors() {
+        let empty1 = Vector::from_f8(0, crate::alloc::vec![], 0.0, 0.0).unwrap();
+        let empty2 = Vector::from_f8(0, crate::alloc::vec![], 0.0, 0.0).unwrap();
+        assert_eq!(vector_distance_cos(&empty1, &empty2).unwrap(), 0.0);
+
+        let zero = vector_convert(
+            Vector::from_f32(crate::alloc::vec![0.0, 0.0, 0.0]),
+            VectorType::Float8,
+        )
+        .unwrap();
+        let nonzero = vector_convert(
+            Vector::from_f32(crate::alloc::vec![1.0, 2.0, 3.0]),
+            VectorType::Float8,
+        )
+        .unwrap();
+        let constant = vector_convert(
+            Vector::from_f32(crate::alloc::vec![1.0, 1.0, 1.0]),
+            VectorType::Float8,
+        )
+        .unwrap();
+
+        assert_eq!(vector_distance_cos(&zero, &zero).unwrap(), 0.0);
+        assert_eq!(vector_distance_cos(&nonzero, &zero).unwrap(), 1.0);
+        assert_eq!(vector_distance_cos(&zero, &nonzero).unwrap(), 1.0);
+        assert_eq!(vector_distance_cos(&constant, &zero).unwrap(), 1.0);
+
+        // A quantized vector whose affine values evaluate to exact zero with non-zero alpha.
+        let shifted_zero = Vector::from_f8(3, crate::alloc::vec![2, 2, 2], 0.5, -1.0).unwrap();
+        assert_eq!(vector_distance_cos(&shifted_zero, &zero).unwrap(), 0.0);
+        assert_eq!(vector_distance_cos(&shifted_zero, &nonzero).unwrap(), 1.0);
+
+        // Two non-zero orthogonal vectors have dot == 0 and cosine distance 1.0.
+        let e1 = vector_convert(
+            Vector::from_f32(crate::alloc::vec![1.0, 0.0]),
+            VectorType::Float8,
+        )
+        .unwrap();
+        let e2 = vector_convert(
+            Vector::from_f32(crate::alloc::vec![0.0, 1.0]),
+            VectorType::Float8,
+        )
+        .unwrap();
+        assert_eq!(vector_distance_cos(&e1, &e2).unwrap(), 1.0);
+
+        // NaN parameters must still propagate NaN rather than matching zero guards.
+        let nan_vec = Vector::from_f8(3, crate::alloc::vec![0, 1, 2], f32::NAN, 0.0).unwrap();
+        assert!(vector_distance_cos(&nan_vec, &zero).unwrap().is_nan());
+        assert!(vector_distance_cos(&zero, &nan_vec).unwrap().is_nan());
+        assert!(vector_distance_cos(&nan_vec, &nonzero).unwrap().is_nan());
+    }
+
+    #[test]
+    fn test_vector_distance_cos_f8_norm_cancellation() {
+        // Expanded `a^2 * sumsq + 2 * a * s * sum + s^2 * d` cancels to -2.84e-14 here,
+        // causing `(norm1 * norm2).sqrt()` to return NaN.
+        let v1 = Vector::from_f8(10, crate::alloc::vec![11; 10], 1.0 / 3.0, -11.0 / 3.0).unwrap();
+        let v2 = Vector::from_f8(
+            10,
+            crate::alloc::vec![0, 128, 255, 0, 128, 255, 0, 128, 255, 1],
+            0.5,
+            1.0,
+        )
+        .unwrap();
+
+        let got = vector_distance_cos(&v1, &v2).unwrap();
+        let d1 = vector_convert(
+            Vector::from_f8(10, crate::alloc::vec![11; 10], 1.0 / 3.0, -11.0 / 3.0).unwrap(),
+            VectorType::Float64Dense,
+        )
+        .unwrap();
+        let d2 = vector_convert(
+            Vector::from_f8(
+                10,
+                crate::alloc::vec![0, 128, 255, 0, 128, 255, 0, 128, 255, 1],
+                0.5,
+                1.0,
+            )
+            .unwrap(),
+            VectorType::Float64Dense,
+        )
+        .unwrap();
+        let expected = vector_f64_distance_cos_rust(d1.as_f64_slice(), d2.as_f64_slice());
+
+        assert!(got.is_finite(), "expected finite distance, got {got}");
+        assert!(
+            (got - expected).abs() < 1e-12,
+            "got {got} expected {expected}"
+        );
+
+        let self_dist = vector_distance_cos(&v1, &v1).unwrap();
+        assert!(
+            self_dist.is_finite() && self_dist.abs() < 1e-12,
+            "expected ~0.0 self-distance, got {self_dist}"
+        );
+    }
+
+    #[test]
+    fn test_vector_distance_cos_f8_large_dims_u128_path() {
+        // Synthetic stats for two identical alternating [0, 255] vectors with dims > 1 << 23,
+        // exercising the u128 variance/covariance branch without allocating 16 MiB.
+        let half: u64 = (1 << 22) + 1;
+        let dims = (half * 2) as usize;
+        let sum1 = half * 255;
+        let sumsq1 = half * 255 * 255;
+        let same = f8_cos_from_stats(
+            dims,
+            1.0,
+            -127.5,
+            1.0,
+            -127.5,
+            (sum1, sum1, sumsq1, sumsq1, sumsq1),
+        );
+        assert!(same.abs() < 1e-12, "expected ~0.0, got {same}");
+
+        // Opposite alternating vectors ([0, 255] vs [255, 0]) have doti = 0 and distance 2.0.
+        let opposite = f8_cos_from_stats(
+            dims,
+            1.0,
+            -127.5,
+            1.0,
+            -127.5,
+            (sum1, sum1, sumsq1, sumsq1, 0),
+        );
+        assert!(
+            (opposite - 2.0).abs() < 1e-12,
+            "expected ~2.0, got {opposite}"
+        );
     }
 
     #[test]
